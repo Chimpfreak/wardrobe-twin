@@ -15,7 +15,7 @@ No Google Colab, no Google Drive mounting, and no local CUDA GPU required to run
 git clone https://github.com/Chimpfreak/wardrobe-twin.git
 cd wardrobe-twin
 python3 -m venv .venv && source .venv/bin/activate
-pip install "numpy<2" pillow "gradio>=4.24.0,<5.0.0" "gradio_client>=0.16.0,<2.0.0" "huggingface_hub>=0.20.0,<0.26.0"
+pip install "numpy<2" pillow "gradio>=4.24.0,<5.0.0" "gradio_client>=0.16.0,<2.0.0" "huggingface_hub>=0.20.0,<0.26.0" "pydantic>=2.0.0,<2.10.0" "fastapi>=0.110.0,<0.113.0" "starlette>=0.36.0,<0.39.0"
 ```
 
 ### 2. Download 60 Real VITON-HD Test Cases (Direct from Hugging Face, ~20 sec)
