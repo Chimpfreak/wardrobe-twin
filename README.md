@@ -1,8 +1,53 @@
-# Wardrobe Twin — Checkpoint 1 (Data Preparation, Raw-Crop Baseline & Prototype)
+# Wardrobe Twin — Automated Closet Digitization & Virtual Try-On
 
 **Course:** DL01 Deep Learning and Generative AI — MSc Data Science (Track C)  
-**Team:** Hridai Metla, Nivetha Nazar, Saliha Mehaboob  
-**Try-On Backbone:** [`yisol/IDM-VTON`](https://github.com/yisol/IDM-VTON) | **Benchmark Dataset:** [`VITON-HD`](https://github.com/shadow2496/VITON-HD)
+**Team:** Hridai Metla (`56009409`), Nivetha Nazar (`82601631`), Saliha Mehaboob (`99317240`)  
+**Try-On Backbone:** [`yisol/IDM-VTON`](https://github.com/yisol/IDM-VTON) | **Benchmark Dataset:** [`VITON-HD`](https://github.com/shadow2496/VITON-HD) (CC BY-NC 4.0)
+
+---
+
+## Checkpoint Progress & Roadmap
+
+| Checkpoint | Status | Milestones & Deliverables |
+| --- | --- | --- |
+| **Checkpoint 1** | **Completed (Ready for Demo)** | Confirmed VITON-HD access/terms; locked 60 paired + 10 unpaired test cases (`seed=42`); built deterministic raw-crop perturbation pipeline; wired real `yisol/IDM-VTON` inference (`--backend hf_space` & `--backend local`); verified real GPU baseline output & telemetry; launched consent-gated Gradio prototype; 6/6 unit/smoke tests passing. |
+| **Checkpoint 2** | **Upcoming** | SCHP garment extraction & normalized cutouts on plain background (Setting 2); searchable local catalog; full 60-case raw-crop baseline runtime & exact local CUDA VRAM profiling. |
+| **Checkpoint 3** | **Planned** | BLIP-2 attribute-specific garment captioning from visible cues (Setting 3); full upload-to-try-on prototype; controlled 60-case + 10-unpaired comparison across all 3 settings. |
+| **Checkpoint 4** | **Planned** | Quantitative metrics (`SSIM`, `LPIPS` full + garment region, `CLIP-I`), 2-reviewer human evaluation (30 shuffled outputs from 10 cases, 1–5 scale), ≥3 failure analyses, charts, architecture diagram, and IEEE paper draft. |
+| **Checkpoint 5** | **Planned** | Final 10–12 page IEEE paper, reproducible code package, live demo rehearsal, and backup recording. |
+
+---
+
+## Checkpoint 1 Updates (Completed)
+
+### 1. Data Preparation & Locked Benchmark (`seed=42`)
+- **Dataset Access**: Verified `VITON-HD` non-commercial research/educational terms (CC BY-NC 4.0) and added `download_viton_subset.py` to pull **60 real VITON-HD test cases** directly from Hugging Face (`TryOnVirtual/VITON-HD-TEST`, **300/300 files** across `image`, `cloth`, `image-densepose`, `agnostic-v3.2`, and `cloth-mask`) in ~23 seconds with zero Google Drive setup.
+- **Locked Evaluation Split**: Generated `data_prep/locked_benchmark_60.json` locking **60 paired reconstruction cases** + **10 unpaired swap check cases** (`seed=42`) using deterministic per-case raw-crop perturbations (`±24 px` edge-padded framing shift + `alpha=0.25` Gaussian-blurred background clutter) and visual grid `data_prep/preview_grid.png`.
+
+### 2. Real `yisol/IDM-VTON` Raw-Crop Baseline (Setting 1)
+- **Controlled Settings**: Perturbed raw crop + generic caption (`"upper body garment"`), `steps=20`, `guidance_scale=2.0`, `seed=42`, resolution `768×1024`.
+- **Verified Smoke Run**: Executed Setting 1 on real VITON-HD Case `#000` (`00067_00.jpg`) via the live `yisol/IDM-VTON` NVIDIA A10G ZeroGPU Space (`--backend hf_space`):
+  - **End-to-End Latency**: `28.069 s` (includes remote SCHP + OpenPose upper-body masking, DensePose, and 20-step SDXL try-on).
+  - **Outputs**: Saved `outputs/baseline/000_baseline.png`, `telemetry.json`, `telemetry_summary.json`, and 3-column `comparison_grid.png` (`Target Person | Baseline Raw Crop | IDM-VTON Output`).
+- **Resilience**: Added incremental per-case telemetry saving and `--resume` support so long runs survive remote quota pauses or GPU disconnects without losing completed outputs.
+
+### 3. Interactive Gradio Prototype & Privacy Guardrail
+- Wired `app_gradio.py` directly to `yisol/IDM-VTON` (`--backend hf_space`, `local`, `auto`, or `mock`).
+- Enforced an explicit **consent checkbox** (unchecked by default) that blocks both session-catalog uploads and try-on inference until confirmed, plus an in-memory session gallery, clear-session button, optional raw-crop simulator, auto-masked upper-body preview, and live latency/VRAM readout.
+- Verified live startup (`HTTP 200 OK`) and **6/6 automated unit/smoke tests** passing (`tests/test_pipeline_smoke.py`).
+
+### 4. Engineering Challenges Encountered & Resolved
+- **Google Colab / Drive Friction**: Eliminated mandatory Colab & Drive mounting by adding direct 60-case Hugging Face VITON-HD subset downloading (`download_viton_subset.py`) and a ZeroGPU `gradio_client` backend (`HFSpaceIDMVTONRunner`) alongside local GPU mode (`IDMVTONRunner`).
+- **Upstream `yisol/IDM-VTON` Metadata & Stub Checkpoints**: Fixed `vitonhd_test_tagged.json` parsing for the real `{"data": [...]}` dict schema (1,874 entries) and added size-based checkpoint validation (`ensure_aux_checkpoints`) to automatically replace the ~30-byte placeholder stubs shipped in `yisol/IDM-VTON/ckpt/`.
+- **Dependency Compatibility**: Pinned `diffusers==0.25.0`, `transformers==4.36.2`, `huggingface_hub<0.26.0`, `pydantic<2.10.0`, `fastapi<0.113.0`, and `starlette<0.39.0` to resolve Gradio 4.x schema/template errors and `TryonPipeline` import mismatches.
+- **Anonymous ZeroGPU Rate Limit**: Anonymous HF Space calls hit a brief quota pause after ~1–2 generations; mitigated via incremental `--resume`, optional `HF_TOKEN` support, and `--backend local` for full 60-case + local CUDA VRAM runs in Checkpoint 2.
+
+---
+
+## Team Responsibilities
+- **Nivetha Nazar (`82601631`)**: Garment extraction (`SCHP`), searchable catalog, and upload interface.
+- **Hridai Metla (`56009409`)**: Diffusion model integration (`yisol/IDM-VTON`) and three controlled comparison settings.
+- **Saliha Mehaboob (`99317240`)**: Benchmark case preparation, evaluation metrics (`SSIM`, `LPIPS`, `CLIP-I`), and human evaluation.
 
 ---
 
@@ -58,6 +103,11 @@ python app_gradio.py --backend hf_space --port 7860
 # Add --share to generate a public gradio.live link for live presentations
 ```
 
+### 6. Run Automated Smoke Tests
+```bash
+python -m unittest discover -s tests -v
+```
+
 ---
 
 ## Repository Contents
@@ -71,7 +121,7 @@ python app_gradio.py --backend hf_space --port 7860
 | `baseline_infer.py` | Runs Setting 1 (**Raw Crop + `"upper body garment"`**) with incremental telemetry saving, `--resume` support, `telemetry.json`, `telemetry_summary.json`, and `comparison_grid.png`. |
 | `app_gradio.py` | Interactive Gradio prototype with privacy/consent guardrail, in-memory session catalog, optional raw-crop simulator, auto-mask preview, and live latency/VRAM readout. |
 | `wardrobe_twin_colab.ipynb` | Optional Google Colab GPU notebook for local CUDA VRAM benchmarking. |
-| `tests/test_pipeline_smoke.py` | Automated CPU unit & smoke test suite (`python -m unittest discover -s tests -v`). |
+| `tests/test_pipeline_smoke.py` | Automated CPU unit & smoke test suite (6 tests covering layout detection, data prep reproducibility, telemetry, consent guardrail, and checkpoint validation). |
 | `CONTEXT.md` | Full project specification, ablation settings, metrics, and Checkpoint 1–5 roadmap. |
 
 ---
@@ -94,6 +144,10 @@ python baseline_infer.py \
 
 ---
 
-## Privacy & Checkpoint 1 Submission Notes
+## Privacy & Blackboard Checkpoint 1 Submission Checklist
 - **Privacy Guardrail**: No VITON-HD or personal user photos are stored in this repository (`.gitignore` excludes `viton_hd_subset/`, `data_prep/`, `outputs/`, and binary weights). The Gradio UI blocks both catalog uploads and try-on inference unless the consent checkbox is explicitly checked.
-- **Blackboard Checkpoint 1 Rules**: Upload files **separately** (not as a ZIP): progress PDF (3–5 pages), working code, and dataset access instructions/manifest.
+- **Blackboard Upload Rules (Upload Separately — Do NOT Submit a ZIP)**:
+  1. `<GroupName>_Checkpoint1_progress.pdf` (3–5 pages: scope, data prep, baseline, prototype, evaluation plan, initial findings/problems, screenshots/outputs, Gantt chart, contribution record)
+  2. `<GroupName>_Checkpoint1_workingCode` (scripts/notebook + `README.md` setup & run instructions)
+  3. `<GroupName>_Checkpoint1_dataset` (dataset access instructions + `locked_benchmark_60.json` manifest)
+  4. **Live Presentation**: 7-minute progress presentation + live prototype demo (all team members present).
