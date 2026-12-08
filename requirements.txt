@@ -25,6 +25,7 @@ scipy>=1.11.1
 # Prototype UI, Remote Space API & Evaluation Metrics
 gradio>=4.24.0,<5.0.0
 gradio_client>=0.16.0,<2.0.0
+pydantic>=2.0.0,<2.10.0
 scikit-image>=0.22.0
 lpips>=0.1.4
 tqdm>=4.66.1

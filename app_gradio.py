@@ -266,7 +266,12 @@ def main():
         get_runner()
 
     app = build_app()
-    app.queue().launch(server_name=args.server_name, server_port=args.port, share=args.share)
+    app.queue().launch(
+        server_name=args.server_name,
+        server_port=args.port,
+        share=args.share,
+        show_api=False,
+    )
 
 
 if __name__ == "__main__":
