@@ -209,6 +209,41 @@ class TestWardrobeTwinCheckpoint1(unittest.TestCase):
             preview = make_mask_gray_preview(Image.new("RGB", (64, 64), color=(10, 20, 30)), mask)
             self.assertEqual(preview.size, (64, 64))
 
+    def test_recursive_drive_discovery_and_zip_extraction(self):
+        import zipfile
+        from viton_utils import discover_viton_root, extract_viton_test_from_zip, find_viton_archives
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "datasets"
+            nested_viton = base / "Aniket's drive" / "zalando-hd-resized"
+            # Create BOTH train/ and test/ to ensure test/ is preferred over train/
+            for split in ("train", "test"):
+                for sub in ("image", "cloth"):
+                    (nested_viton / split / sub).mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (64, 64)).save(nested_viton / "test" / "image" / "00001_00.jpg")
+            Image.new("RGB", (64, 64)).save(nested_viton / "test" / "cloth" / "00001_00.jpg")
+
+            # Passing non-existent sibling path base/VITON-HD should recursively find nested test/
+            discovered = discover_viton_root(str(base / "VITON-HD"))
+            self.assertEqual(discovered.resolve(), (nested_viton / "test").resolve())
+
+            # Test zip archive discovery & selective test/ extraction (skipping train/)
+            zip_dir = Path(tmp) / "zip_drive" / "Shared"
+            zip_dir.mkdir(parents=True, exist_ok=True)
+            zpath = zip_dir / "zalando-hd-resized.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("zalando-hd-resized/train/image/99999_00.jpg", b"traindata")
+                zf.write(nested_viton / "test" / "image" / "00001_00.jpg", "zalando-hd-resized/test/image/00001_00.jpg")
+                zf.write(nested_viton / "test" / "cloth" / "00001_00.jpg", "zalando-hd-resized/test/cloth/00001_00.jpg")
+                zf.writestr("zalando-hd-resized/test_pairs.txt", "00001_00.jpg 00001_00.jpg\n")
+
+            archives = find_viton_archives([str(Path(tmp) / "zip_drive")])
+            self.assertEqual(len(archives), 1)
+
+            extracted_root = extract_viton_test_from_zip(archives[0], Path(tmp) / "extracted")
+            self.assertTrue((extracted_root / "image" / "00001_00.jpg").is_file())
+            self.assertFalse((Path(tmp) / "extracted" / "zalando-hd-resized" / "train").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

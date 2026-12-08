@@ -119,11 +119,154 @@ def _first_existing_file(candidates: Iterable[Path]) -> Optional[Path]:
     return None
 
 
+import zipfile
+
+
+def _is_viton_split_dir(path: Path) -> bool:
+    return (path / "image").is_dir() and (path / "cloth").is_dir()
+
+
+def _score_viton_candidate(path: Path) -> Tuple[int, int, str]:
+    """Higher score is better: strongly prefer `test` split over `train`."""
+    parts = [p.lower() for p in path.parts]
+    joined = "/".join(parts)
+    score = 0
+    if path.name.lower() == "test":
+        score += 100
+    elif "test" in parts:
+        score += 60
+    if path.name.lower() == "train" or "train" in parts:
+        score -= 80
+    if "viton" in joined or "zalando" in joined:
+        score += 30
+    if (path / "agnostic-mask").is_dir():
+        score += 15
+    if (path / "image-densepose").is_dir():
+        score += 15
+    return (score, -len(parts), joined)
+
+
+def _scan_for_viton_dirs(root: Path, max_depth: int = 4) -> List[Path]:
+    """Bounded BFS/walk under `root` for folders containing both `image/` and `cloth/`."""
+    found: List[Path] = []
+    if not root.is_dir():
+        return found
+
+    stack: List[Tuple[Path, int]] = [(root, 0)]
+    visited = set()
+    skip_names = {".git", ".ipynb_checkpoints", "__pycache__", ".venv", "venv", "node_modules"}
+
+    while stack:
+        current, depth = stack.pop()
+        try:
+            real_key = os.path.realpath(current)
+        except OSError:
+            continue
+        if real_key in visited:
+            continue
+        visited.add(real_key)
+
+        if _is_viton_split_dir(current):
+            found.append(current)
+            # Don't descend inside image/cloth split folders
+            continue
+
+        if depth >= max_depth:
+            continue
+
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+
+        for child in children:
+            if child.is_dir() and child.name not in skip_names and not child.name.startswith("."):
+                stack.append((child, depth + 1))
+
+    return found
+
+
+def find_viton_archives(
+    search_roots: Sequence[str],
+    max_depth: int = 4,
+) -> List[Path]:
+    """Search given directories (up to `max_depth`) for VITON-HD / Zalando zip archives."""
+    matches: List[Path] = []
+    seen = set()
+    keywords = ("viton", "zalando", "hd_resized", "hd-resized")
+    skip_names = {".git", ".ipynb_checkpoints", "__pycache__", ".venv", "venv"}
+
+    for raw in search_roots:
+        root = Path(raw).expanduser()
+        if not root.is_dir():
+            continue
+        stack: List[Tuple[Path, int]] = [(root, 0)]
+        while stack:
+            current, depth = stack.pop()
+            try:
+                entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_file() and entry.suffix.lower() == ".zip":
+                    lname = entry.name.lower()
+                    if any(k in lname for k in keywords) or lname in ("test.zip", "datasets.zip"):
+                        real = os.path.realpath(entry)
+                        if real not in seen:
+                            seen.add(real)
+                            matches.append(entry)
+                elif (
+                    depth < max_depth
+                    and entry.is_dir()
+                    and entry.name not in skip_names
+                    and not entry.name.startswith(".")
+                ):
+                    stack.append((entry, depth + 1))
+
+    return matches
+
+
+def extract_viton_test_from_zip(zip_path: str | Path, dest_dir: str | Path) -> Path:
+    """Selectively extract the VITON-HD `test/` split and pair metadata from a zip archive."""
+    zpath = Path(zip_path).expanduser().resolve()
+    dest = Path(dest_dir).expanduser().resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zpath, "r") as zf:
+        names = zf.namelist()
+        # Extract only test/ contents + test_pairs.txt / tagged json if archive also has train/
+        has_test_subdir = any("/test/" in f"/{n}" for n in names)
+        selected = []
+        for name in names:
+            if name.endswith("/") or "__MACOSX" in name:
+                continue
+            norm = f"/{name.lstrip('./')}"
+            lname = norm.lower()
+            if has_test_subdir:
+                if (
+                    "/test/" in lname
+                    or lname.endswith("/test_pairs.txt")
+                    or lname.endswith("/vitonhd_test_tagged.json")
+                ):
+                    selected.append(name)
+            else:
+                selected.append(name)
+
+        if not selected:
+            raise RuntimeError(f"Zip archive '{zpath}' did not contain any extractable VITON-HD files.")
+
+        for member in selected:
+            zf.extract(member, dest)
+
+    return discover_viton_root(str(dest))
+
+
 def discover_viton_root(
     explicit_path: Optional[str] = None,
     extra_candidates: Sequence[str] = (),
+    recursive_max_depth: int = 4,
 ) -> Path:
-    """Find an existing VITON-HD root or test directory."""
+    """Find an existing VITON-HD root or test directory (including nested Drive folders)."""
     candidates: List[str] = []
     if explicit_path:
         candidates.append(explicit_path)
@@ -133,25 +276,51 @@ def discover_viton_root(
     candidates.extend(extra_candidates)
     candidates.extend(DEFAULT_DRIVE_CANDIDATES)
 
+    # 1. Fast direct check on explicit path + standard locations
     for raw in candidates:
         p = Path(raw).expanduser()
         if p.is_dir():
-            if (p / "image").is_dir() and (p / "cloth").is_dir():
+            if _is_viton_split_dir(p):
                 return p
-            if (p / "test" / "image").is_dir() and (p / "test" / "cloth").is_dir():
-                return p
-            # Handle nested zip extraction like VITON-HD/zalando-hd-resized/test
-            for child in sorted(p.iterdir()):
-                if child.is_dir():
-                    if (child / "image").is_dir() and (child / "cloth").is_dir():
-                        return child
-                    if (child / "test" / "image").is_dir() and (child / "test" / "cloth").is_dir():
-                        return child
+            if _is_viton_split_dir(p / "test"):
+                return p / "test"
+
+    # 2. Bounded recursive scan of explicit path's nearest existing ancestor + Drive root
+    scan_roots: List[Path] = []
+    if explicit_path:
+        p = Path(explicit_path).expanduser()
+        if p.is_dir():
+            scan_roots.append(p)
+        elif p.parent.is_dir():
+            scan_roots.append(p.parent)
+    for fallback_scan in (Path("/content/drive/MyDrive/datasets"), Path("/content/drive/MyDrive"), Path("/content")):
+        if fallback_scan.is_dir():
+            scan_roots.append(fallback_scan)
+
+    discovered: List[Path] = []
+    seen_roots = set()
+    for sroot in scan_roots:
+        real = os.path.realpath(sroot)
+        if real in seen_roots:
+            continue
+        seen_roots.add(real)
+        discovered.extend(_scan_for_viton_dirs(sroot, max_depth=recursive_max_depth))
+
+    if discovered:
+        discovered.sort(key=_score_viton_candidate, reverse=True)
+        return discovered[0]
+
+    # 3. Check if zipped VITON-HD archives exist to give an actionable message
+    archives = find_viton_archives([str(r) for r in scan_roots], max_depth=recursive_max_depth)
+    archive_hint = ""
+    if archives:
+        archive_hint = " Found zip archive(s): " + ", ".join(str(a) for a in archives[:3]) + "."
 
     searched = ", ".join(candidates[:6])
     raise FileNotFoundError(
         f"Could not locate a valid VITON-HD directory containing 'image/' and 'cloth/'. "
-        f"Searched: {searched}. Pass --viton_root /path/to/VITON-HD (or VITON-HD/test)."
+        f"Searched: {searched} (and recursively under {[str(r) for r in scan_roots[:3]]})."
+        f"{archive_hint} Pass --viton_root /path/to/VITON-HD (or VITON-HD/test)."
     )
 
 
