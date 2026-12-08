@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# IDM-VTON clone & model weights (do not commit large binaries)
+IDM-VTON/
+ckpt/
+*.pt
+*.pth
+*.bin
+*.onnx
+*.pkl
+*.safetensors
+
+# Generated data, outputs, and personal/dataset images
+# Privacy guardrail: never commit VITON-HD or personal user photos to git.
+data_prep/
+outputs/
+*.log
+
+# Jupyter / OS / IDE
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
