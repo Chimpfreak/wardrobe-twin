@@ -20,12 +20,13 @@ import gradio as gr
 import numpy as np
 from PIL import Image
 
-from idm_vton_runner import IDMVTONRunner, MockTryOnRunner
+from idm_vton_runner import create_runner
 from prepare_data import make_perturbed_raw_crop
 
 CATALOG: List[Dict[str, object]] = []
 RUNNER: Optional[object] = None
 RUNNER_CONFIG: Dict[str, object] = {
+    "backend": "auto",
     "idm_vton_dir": None,
     "low_vram": None,
     "auto_download_ckpts": True,
@@ -34,19 +35,19 @@ RUNNER_CONFIG: Dict[str, object] = {
 
 
 def get_runner():
-    """Lazy-load the configured IDM-VTON (or opt-in mock) runner once per session."""
+    """Lazy-load the configured IDM-VTON (local GPU, HF Space, or mock) runner once per session."""
     global RUNNER
     if RUNNER is not None:
         return RUNNER
 
-    if RUNNER_CONFIG["mock"]:
-        RUNNER = MockTryOnRunner()
-    else:
-        RUNNER = IDMVTONRunner(
-            idm_vton_dir=RUNNER_CONFIG["idm_vton_dir"],
-            low_vram=RUNNER_CONFIG["low_vram"],
-            auto_download_ckpts=bool(RUNNER_CONFIG["auto_download_ckpts"]),
-        )
+    effective_backend = "mock" if RUNNER_CONFIG["mock"] else str(RUNNER_CONFIG.get("backend", "auto"))
+    RUNNER, _ = create_runner(
+        backend=effective_backend,
+        idm_vton_dir=RUNNER_CONFIG["idm_vton_dir"],
+        low_vram=RUNNER_CONFIG["low_vram"],
+        auto_download_ckpts=bool(RUNNER_CONFIG["auto_download_ckpts"]),
+    )
+    if hasattr(RUNNER, "load_pipeline"):
         RUNNER.load_pipeline()
     return RUNNER
 
@@ -233,20 +234,27 @@ def build_app() -> gr.Blocks:
 
 def main():
     parser = argparse.ArgumentParser(description="Launch Wardrobe Twin Gradio prototype.")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "local", "hf_space", "mock"],
+        default="auto",
+        help="Inference backend: 'auto' (local GPU if available else live yisol/IDM-VTON HF Space), 'local', 'hf_space', or 'mock'.",
+    )
     parser.add_argument("--idm_vton_dir", default=None, help="Path to cloned yisol/IDM-VTON repo.")
     parser.add_argument("--server_name", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7860)
-    parser.add_argument("--share", action="store_true", help="Create a public gradio.live link (useful in Colab).")
+    parser.add_argument("--share", action="store_true", help="Create a public gradio.live link for live demos.")
     parser.add_argument("--low_vram", action="store_true", help="Force low-VRAM mode (recommended for 15 GB T4).")
     parser.add_argument("--no_low_vram", action="store_true", help="Keep all modules on GPU.")
-    parser.add_argument("--preload", action="store_true", help="Load IDM-VTON weights before opening the UI.")
+    parser.add_argument("--preload", action="store_true", help="Load/connect IDM-VTON backend before opening the UI.")
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Opt-in CPU dry-run mode (for UI smoke testing without GPU weights).",
+        help="Shortcut for --backend mock (CPU dry-run UI smoke testing).",
     )
     args = parser.parse_args()
 
+    RUNNER_CONFIG["backend"] = args.backend
     RUNNER_CONFIG["idm_vton_dir"] = args.idm_vton_dir
     RUNNER_CONFIG["mock"] = args.mock
     if args.low_vram:

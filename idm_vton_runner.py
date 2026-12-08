@@ -544,6 +544,174 @@ class IDMVTONRunner:
         )
 
 
+class HFSpaceIDMVTONRunner:
+    """Runs real `yisol/IDM-VTON` inference remotely on Hugging Face ZeroGPU (A10G).
+
+    Requires zero local GPU, zero detectron2 compilation, and zero local model weights.
+    Uses `gradio_client` against the official `yisol/IDM-VTON` Space (`/tryon` endpoint).
+    """
+
+    def __init__(
+        self,
+        space_id: str = DEFAULT_MODEL_ID,
+        hf_token: Optional[str] = None,
+    ):
+        self.space_id = space_id
+        self.hf_token = hf_token or os.environ.get("HF_TOKEN")
+        self._client = None
+
+    def load_pipeline(self) -> None:
+        if self._client is not None:
+            return
+        from gradio_client import Client
+
+        print(f"[IDM-VTON HF Space] Connecting to '{self.space_id}' (ZeroGPU A10G) ...")
+        kwargs = {"httpx_kwargs": {"timeout": 120.0}}
+        if self.hf_token:
+            kwargs["hf_token"] = self.hf_token
+        self._client = Client(self.space_id, **kwargs)
+        print("[IDM-VTON HF Space] Connected.")
+
+    def infer(
+        self,
+        person_img: Image.Image,
+        cloth_img: Image.Image,
+        caption: str = "upper body garment",
+        mask_img: Optional[Image.Image] = None,
+        pose_img: Optional[Image.Image] = None,
+        num_inference_steps: int = 20,
+        guidance_scale: float = 2.0,
+        seed: int = 42,
+        width: int = 768,
+        height: int = 1024,
+        auto_crop: bool = False,
+        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
+    ) -> TryOnResult:
+        import tempfile
+        from gradio_client import handle_file
+
+        self.load_pipeline()
+        steps_clamped = max(20, min(40, int(num_inference_steps)))
+        t0 = time.perf_counter()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            person_path = os.path.join(tmpdir, "person.png")
+            cloth_path = os.path.join(tmpdir, "cloth.png")
+            person_img.convert("RGB").save(person_path)
+            cloth_img.convert("RGB").save(cloth_path)
+
+            layers = []
+            use_auto_mask = mask_img is None
+            if mask_img is not None:
+                mask_path = os.path.join(tmpdir, "mask.png")
+                pil_to_binary_mask(mask_img).convert("RGB").save(mask_path)
+                layers = [handle_file(mask_path)]
+
+            last_err = None
+            for attempt in range(2):
+                try:
+                    out_path, masked_path = self._client.predict(
+                        dict={
+                            "background": handle_file(person_path),
+                            "layers": layers,
+                            "composite": None,
+                        },
+                        garm_img=handle_file(cloth_path),
+                        garment_des=str(caption),
+                        is_checked=use_auto_mask,
+                        is_checked_crop=bool(auto_crop),
+                        denoise_steps=steps_clamped,
+                        seed=int(seed),
+                        api_name="/tryon",
+                    )
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if attempt == 0 and "timeout" in str(exc).lower():
+                        print(f"[IDM-VTON HF Space] Transient timeout ({exc}); retrying once ...")
+                        time.sleep(2.0)
+                        continue
+                    raise
+            if last_err is not None:
+                raise last_err
+
+            with Image.open(out_path) as im:
+                output_pil = im.convert("RGB")
+            with Image.open(masked_path) as im:
+                mask_gray_pil = im.convert("RGB")
+
+        elapsed = time.perf_counter() - t0
+        mask_pil = (
+            pil_to_binary_mask(mask_img.resize(output_pil.size, Image.NEAREST))
+            if mask_img is not None
+            else Image.new("L", output_pil.size, color=0)
+        )
+        return TryOnResult(
+            output_image=output_pil,
+            mask_image=mask_pil,
+            mask_gray_image=mask_gray_pil,
+            pose_image=pose_img,
+            mask_source="viton_hd" if mask_img is not None else "hf_space_auto_schp_openpose",
+            pose_source="hf_space_auto_densepose",
+            latency_sec=elapsed,
+            peak_vram_mb=0.0,
+            backend="hf_space_yisol_idm_vton",
+        )
+
+
+def create_runner(
+    backend: str = "auto",
+    idm_vton_dir: Optional[str] = None,
+    low_vram: Optional[bool] = None,
+    auto_download_ckpts: bool = True,
+    space_id: str = DEFAULT_MODEL_ID,
+    hf_token: Optional[str] = None,
+):
+    """Instantiate the requested runner backend (`auto`, `local`, `hf_space`, or `mock`)."""
+    if backend == "mock":
+        return MockTryOnRunner(), "mock"
+
+    if backend == "hf_space":
+        return HFSpaceIDMVTONRunner(space_id=space_id, hf_token=hf_token), "hf_space"
+
+    if backend == "local":
+        return (
+            IDMVTONRunner(
+                idm_vton_dir=idm_vton_dir,
+                low_vram=low_vram,
+                auto_download_ckpts=auto_download_ckpts,
+            ),
+            "idm_vton",
+        )
+
+    if backend == "auto":
+        has_cuda = False
+        try:
+            import torch
+
+            has_cuda = torch.cuda.is_available()
+        except Exception:
+            has_cuda = False
+
+        if has_cuda:
+            try:
+                resolve_idm_vton_dir(idm_vton_dir)
+                return (
+                    IDMVTONRunner(
+                        idm_vton_dir=idm_vton_dir,
+                        low_vram=low_vram,
+                        auto_download_ckpts=auto_download_ckpts,
+                    ),
+                    "idm_vton",
+                )
+            except FileNotFoundError:
+                pass
+        return HFSpaceIDMVTONRunner(space_id=space_id, hf_token=hf_token), "hf_space"
+
+    raise ValueError(f"Unsupported backend '{backend}'. Choose from: auto, local, hf_space, mock.")
+
+
 class MockTryOnRunner:
     """Opt-in CPU dry-run backend for unit/smoke testing without GPU weights."""
 

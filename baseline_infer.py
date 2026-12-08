@@ -20,11 +20,18 @@ from typing import Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
-from idm_vton_runner import IDMVTONRunner, MockTryOnRunner
+from idm_vton_runner import create_runner
 from viton_utils import resolve_viton_layout
 
 
-def _gpu_metadata() -> Dict[str, object]:
+def _gpu_metadata(backend_name: str = "idm_vton") -> Dict[str, object]:
+    if backend_name == "hf_space":
+        return {
+            "device": "remote:huggingface-zero-a10g (yisol/IDM-VTON Space)",
+            "total_vram_mb": None,
+            "cuda_version": None,
+            "vram_note": "Remote ZeroGPU A10G inference via gradio_client; local CUDA peak_vram_mb is N/A.",
+        }
     try:
         import torch
 
@@ -67,10 +74,11 @@ def save_comparison_grid(
     for r_idx, (label, person_p, cloth_p, out_p) in enumerate(sample):
         y = header_h + r_idx * (th + pad)
         for c_idx, img_path in enumerate((person_p, cloth_p, out_p)):
-            img = Image.open(img_path).convert("RGB").resize(thumb_size, Image.BILINEAR)
+            with Image.open(img_path) as im:
+                img = im.convert("RGB").resize(thumb_size, Image.BILINEAR)
             x = pad + c_idx * (tw + pad)
             canvas.paste(img, (x, y))
-        draw.rectangle([pad, y, pad + 170, y + 20], fill=(0, 0, 0))
+        draw.rectangle([pad, y, pad + 185, y + 20], fill=(0, 0, 0))
         draw.text((pad + 4, y + 4), label, fill=(255, 255, 255))
 
     canvas.save(out_path)
@@ -91,6 +99,8 @@ def run_baseline(
     limit: Optional[int] = None,
     low_vram: Optional[bool] = None,
     auto_download_ckpts: bool = True,
+    backend: str = "auto",
+    resume: bool = False,
     mock: bool = False,
 ) -> Dict[str, object]:
     """Execute raw-crop baseline inference over the locked manifest and record telemetry."""
@@ -105,17 +115,16 @@ def run_baseline(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    log_path = out_path / "telemetry.json"
+    summary_path = out_path / "telemetry_summary.json"
 
-    if mock:
-        runner = MockTryOnRunner()
-        backend_name = "mock"
-    else:
-        runner = IDMVTONRunner(
-            idm_vton_dir=idm_vton_dir,
-            low_vram=low_vram,
-            auto_download_ckpts=auto_download_ckpts,
-        )
-        backend_name = "idm_vton"
+    effective_backend = "mock" if mock else backend
+    runner, backend_name = create_runner(
+        backend=effective_backend,
+        idm_vton_dir=idm_vton_dir,
+        low_vram=low_vram,
+        auto_download_ckpts=auto_download_ckpts,
+    )
 
     run_queue: List[Tuple[str, dict]] = []
     if mode in ("paired", "both"):
@@ -132,9 +141,41 @@ def run_baseline(
     if not run_queue:
         raise RuntimeError(f"No benchmark cases found in {manifest_path} for mode='{mode}'.")
 
-    logs = []
+    existing_by_key: Dict[Tuple[str, int], dict] = {}
+    if resume and log_path.is_file():
+        for rec in json.loads(log_path.read_text(encoding="utf-8")):
+            existing_by_key[(rec.get("mode", "paired"), int(rec["id"]))] = rec
+
+    logs: List[dict] = []
     grid_rows: List[Tuple[str, str, str, str]] = []
 
+    def _flush_outputs() -> Dict[str, object]:
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(logs, f, indent=2)
+        latencies = [r["latency_sec"] for r in logs] if logs else [0.0]
+        vrams = [r["peak_vram_mb"] for r in logs] if logs else [0.0]
+        grid_p = save_comparison_grid(grid_rows, str(out_path / "comparison_grid.png"))
+        summ = {
+            "setting": "baseline_raw_crop",
+            "backend": backend_name,
+            "mode": mode,
+            "num_cases": len(logs),
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "seed": seed,
+            "resolution": [width, height],
+            "hardware": _gpu_metadata(backend_name),
+            "mean_latency_sec": round(statistics.mean(latencies), 3),
+            "median_latency_sec": round(statistics.median(latencies), 3),
+            "max_peak_vram_mb": round(max(vrams), 1),
+            "telemetry_path": str(log_path),
+            "comparison_grid_path": grid_p,
+        }
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summ, f, indent=2)
+        return summ
+
+    stopped_early = None
     for run_mode, case in run_queue:
         case_id = int(case["id"])
         person_path = layout.image_dir / case["person"]
@@ -147,6 +188,39 @@ def run_baseline(
         else:
             cloth_path = Path(case["raw_crop_path"])
             out_file = out_path / f"{case_id:03d}_baseline.png"
+
+        if resume and out_file.is_file():
+            prev = existing_by_key.get((run_mode, case_id))
+            if prev is None:
+                prev = {
+                    "id": case_id,
+                    "mode": run_mode,
+                    "person": case["person"],
+                    "cloth_input": str(cloth_path),
+                    "caption": case.get("generic_caption", "upper body garment"),
+                    "steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "seed": seed,
+                    "resolution": [width, height],
+                    "backend": backend_name,
+                    "mask_source": "resumed",
+                    "pose_source": "resumed",
+                    "latency_sec": 0.0,
+                    "peak_vram_mb": 0.0,
+                    "output_path": str(out_file),
+                }
+            logs.append(prev)
+            grid_rows.append(
+                (
+                    f"#{case_id:03d} ({run_mode}) {prev['latency_sec']}s",
+                    str(person_path),
+                    str(cloth_path),
+                    str(out_file),
+                )
+            )
+            print(f"[{run_mode} #{case_id:03d}] Skipped (already exists at {out_file})")
+            _flush_outputs()
+            continue
 
         with Image.open(person_path) as im:
             person_img = im.convert("RGB")
@@ -168,18 +242,27 @@ def run_baseline(
             pose_img = None
 
         caption = case.get("generic_caption", "upper body garment")
-        result = runner.infer(
-            person_img=person_img,
-            cloth_img=cloth_img,
-            caption=caption,
-            mask_img=mask_img,
-            pose_img=pose_img,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            seed=seed,
-            width=width,
-            height=height,
-        )
+        try:
+            result = runner.infer(
+                person_img=person_img,
+                cloth_img=cloth_img,
+                caption=caption,
+                mask_img=mask_img,
+                pose_img=pose_img,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                seed=seed,
+                width=width,
+                height=height,
+            )
+        except Exception as exc:
+            if "zerogpu quota" in str(exc).lower() or "exceeded your" in str(exc).lower():
+                stopped_early = str(exc)
+                print(f"[WARN] Stopping early due to ZeroGPU quota limit: {exc}")
+                print("[WARN] Completed cases have been saved; re-run with --resume after quota resets or set HF_TOKEN.")
+                break
+            raise
+
         result.output_image.save(out_file)
 
         record = {
@@ -213,34 +296,13 @@ def run_baseline(
             f"latency={record['latency_sec']}s | peak_vram={record['peak_vram_mb']} MB | "
             f"mask={result.mask_source} | pose={result.pose_source}"
         )
+        _flush_outputs()
 
-    log_path = out_path / "telemetry.json"
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(logs, f, indent=2)
-
-    latencies = [r["latency_sec"] for r in logs]
-    vrams = [r["peak_vram_mb"] for r in logs]
-    grid_path = save_comparison_grid(grid_rows, str(out_path / "comparison_grid.png"))
-
-    summary = {
-        "setting": "baseline_raw_crop",
-        "backend": backend_name,
-        "mode": mode,
-        "num_cases": len(logs),
-        "steps": steps,
-        "guidance_scale": guidance_scale,
-        "seed": seed,
-        "resolution": [width, height],
-        "hardware": _gpu_metadata(),
-        "mean_latency_sec": round(statistics.mean(latencies), 3),
-        "median_latency_sec": round(statistics.median(latencies), 3),
-        "max_peak_vram_mb": round(max(vrams), 1),
-        "telemetry_path": str(log_path),
-        "comparison_grid_path": grid_path,
-    }
-    summary_path = out_path / "telemetry_summary.json"
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    summary = _flush_outputs()
+    if stopped_early:
+        summary["stopped_early_reason"] = stopped_early
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
 
     print(f"Wrote {len(logs)} telemetry records to {log_path}")
     print(f"Summary saved to {summary_path}: mean_latency={summary['mean_latency_sec']}s, max_vram={summary['max_peak_vram_mb']} MB")
@@ -262,6 +324,12 @@ def main():
         help="Path to cloned yisol/IDM-VTON repo (auto-detects IDM_VTON_DIR / ./IDM-VTON / /content/IDM-VTON).",
     )
     parser.add_argument(
+        "--backend",
+        choices=["auto", "local", "hf_space", "mock"],
+        default="auto",
+        help="Inference backend: 'auto' (local GPU if available else live yisol/IDM-VTON HF Space), 'local', 'hf_space', or 'mock'.",
+    )
+    parser.add_argument(
         "--mode",
         choices=["paired", "unpaired", "both"],
         default="paired",
@@ -281,9 +349,14 @@ def main():
         help="Disable automatic download of missing DensePose/OpenPose/SCHP auxiliary checkpoints.",
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip cases that already have saved outputs in --out_dir and append to existing telemetry.",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
-        help="Opt-in CPU dry-run mode (no GPU/weights required; clearly tagged backend='mock' in telemetry).",
+        help="Shortcut for --backend mock (CPU dry-run mode; clearly tagged backend='mock' in telemetry).",
     )
     args = parser.parse_args()
 
@@ -307,6 +380,8 @@ def main():
         limit=args.limit,
         low_vram=low_vram,
         auto_download_ckpts=not args.no_auto_download_ckpts,
+        backend=args.backend,
+        resume=args.resume,
         mock=args.mock,
     )
 

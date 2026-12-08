@@ -20,6 +20,7 @@ ckpt/
 
 # Generated data, outputs, and personal/dataset images
 # Privacy guardrail: never commit VITON-HD or personal user photos to git.
+viton_hd_subset/
 data_prep/
 outputs/
 *.log
