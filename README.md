@@ -26,10 +26,19 @@
 
 ### 2. Real `yisol/IDM-VTON` Raw-Crop Baseline (Setting 1)
 - **Controlled Settings**: Perturbed raw crop + generic caption (`"upper body garment"`), `steps=20`, `guidance_scale=2.0`, `seed=42`, resolution `768×1024`.
-- **Verified Smoke Run**: Executed Setting 1 on real VITON-HD Case `#000` (`00067_00.jpg`) via the live `yisol/IDM-VTON` NVIDIA A10G ZeroGPU Space (`--backend hf_space`):
-  - **End-to-End Latency**: `28.069 s` (includes remote SCHP + OpenPose upper-body masking, DensePose, and 20-step SDXL try-on).
-  - **Outputs**: Saved `outputs/baseline/000_baseline.png`, `telemetry.json`, `telemetry_summary.json`, and 3-column `comparison_grid.png` (`Target Person | Baseline Raw Crop | IDM-VTON Output`).
-- **Resilience**: Added incremental per-case telemetry saving and `--resume` support so long runs survive remote quota pauses or GPU disconnects without losing completed outputs.
+- **Verified Paired Reconstruction (n = 4, Cases `#000`–`#003`, A10G ZeroGPU `--backend hf_space`)**:
+  - **Mean Latency**: `26.680 s` (`21.797 s`–`33.228 s`, including remote SCHP + OpenPose auto-masking, DensePose, and 20-step SDXL try-on).
+  - **Initial Baseline Mean SSIM**: `0.8327` (`#000` navy Adidas tee `0.9045`, `#001` olive pleated vest `0.7923`, `#002` fine striped tee `0.7457`, `#003` black bow blouse `0.8884`) — confirming fine stripes & pleats degrade under raw-crop clutter and generic captions.
+- **Verified Unpaired Swap Checks (n = 2, Cases `#000` & `#001`)**:
+  - **Mean Latency**: `19.894 s` (`11.587 s` and `28.201 s`); both cases visually confirm authentic cross-garment synthesis with **zero target-top copying**.
+- **Resilience**: Incremental per-case telemetry saving (`telemetry.json`, `telemetry_summary.json`, `comparison_grid.png`) and `--resume` support prevent lost work on quota pauses or disconnects.
+
+### Checkpoint 1 Blackboard Submission Files (`checkpoint1_submission/`)
+Upload these files **separately** to Blackboard (do **not** upload a ZIP):
+- [`WardrobeTwin_Checkpoint1_progress.pdf`](checkpoint1_submission/WardrobeTwin_Checkpoint1_progress.pdf) — 4-page progress report (scope, architecture diagram, data prep, 4 paired + 2 unpaired baseline outputs & SSIM/latency tables, Gradio prototype screenshot, evaluation plan, findings/resolutions, Gantt chart, team contribution record).
+- [`WardrobeTwin_Checkpoint1_workingCode.ipynb`](checkpoint1_submission/WardrobeTwin_Checkpoint1_workingCode.ipynb) — Self-contained runnable Checkpoint 1 notebook (plus all modular `.py` scripts & `README.md` in this repo).
+- [`WardrobeTwin_Checkpoint1_dataset.pdf`](checkpoint1_submission/WardrobeTwin_Checkpoint1_dataset.pdf) & [`locked_benchmark_60.json`](checkpoint1_submission/locked_benchmark_60.json) — VITON-HD CC BY-NC 4.0 confirmation, one-command reproducible download instructions, and locked 60 paired + 10 unpaired split manifest.
+- [`WardrobeTwin_Checkpoint1_presentation_guide.md`](checkpoint1_submission/WardrobeTwin_Checkpoint1_presentation_guide.md) — 7-minute presentation & live demo script divided evenly across all 3 team members.
 
 ### 3. Interactive Gradio Prototype & Privacy Guardrail
 - Wired `app_gradio.py` directly to `yisol/IDM-VTON` (`--backend hf_space`, `local`, `auto`, or `mock`).
