@@ -121,15 +121,15 @@ async function normalizeUploadBlob(fileOrBlob, maxDim = 1280) {
 }
 
 /**
- * Simulates Setting 1 Baseline perturbed raw crop (±24px shift + blurred background clutter, alpha=0.25)
- * right in HTML5 Canvas so it mirrors prepare_data.py live in the browser.
+ * Simulates Setting 1 Baseline perturbed raw crop (±24px shift + subtle neutral blurred clutter)
+ * right in HTML5 Canvas so it faithfully matches prepare_data.py without RGB color-blob artifacts.
  */
 async function createPerturbedRawCropBlob(file, indexSeed) {
   const bitmap = await createImageBitmap(file);
   const w = bitmap.width;
   const h = bitmap.height;
   const rng = mulberry32(42 * 10000 + indexSeed);
-  const shiftPx = 24;
+  const shiftPx = Math.min(24, Math.round(Math.min(w, h) * 0.05));
   const dx = Math.round((rng() * 2 - 1) * shiftPx);
   const dy = Math.round((rng() * 2 - 1) * shiftPx);
 
@@ -138,29 +138,31 @@ async function createPerturbedRawCropBlob(file, indexSeed) {
   canvas.height = h;
   const ctx = canvas.getContext("2d");
 
-  ctx.fillStyle = "#dad8d2";
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(bitmap, dx, dy, w, h);
+  // Slight zoom + shift avoids exposing blank borders (mirrors edge-padded shift in prepare_data.py)
+  const pad = Math.abs(shiftPx) + 2;
+  ctx.drawImage(bitmap, dx - pad, dy - pad, w + pad * 2, h + pad * 2);
 
+  // Fine neutral luminance haze (matches full-res RGB noise after GaussianBlur(radius=6),
+  // which averages out to neutral ~128 gray rather than colorful coarse RGB blocks)
   const noiseCanvas = document.createElement("canvas");
-  const nw = Math.max(24, Math.round(w / 14));
-  const nh = Math.max(24, Math.round(h / 14));
+  const nw = Math.min(w, 256);
+  const nh = Math.min(h, 256);
   noiseCanvas.width = nw;
   noiseCanvas.height = nh;
   const nctx = noiseCanvas.getContext("2d");
   const imgData = nctx.createImageData(nw, nh);
   for (let i = 0; i < imgData.data.length; i += 4) {
-    imgData.data[i] = Math.floor(40 + rng() * 180);
-    imgData.data[i + 1] = Math.floor(40 + rng() * 180);
-    imgData.data[i + 2] = Math.floor(40 + rng() * 180);
+    const v = Math.floor(110 + rng() * 45);
+    imgData.data[i] = v;
+    imgData.data[i + 1] = v;
+    imgData.data[i + 2] = v;
     imgData.data[i + 3] = 255;
   }
   nctx.putImageData(imgData, 0, 0);
 
   ctx.save();
-  ctx.globalAlpha = 0.25;
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
+  ctx.globalAlpha = 0.22;
+  ctx.filter = "blur(4px)";
   ctx.drawImage(noiseCanvas, 0, 0, w, h);
   ctx.restore();
 
