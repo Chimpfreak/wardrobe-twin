@@ -106,7 +106,16 @@ python baseline_infer.py \
 ```
 Results are saved incrementally after every case (`outputs/baseline/telemetry.json`, `telemetry_summary.json`, and `comparison_grid.png`). If free ZeroGPU quota pauses mid-run, re-run with `--resume` to pick up cleanly where you left off.
 
-### 5. Launch Live Gradio Prototype
+### 5. Launch Live Prototype (Vercel Web App or Local Gradio)
+
+**Option A — Deploy Live Demo on Vercel (Recommended for Classroom Presentation, 60 sec, Zero Local Setup):**
+1. Go to [vercel.com/new](https://vercel.com/new) and import `Chimpfreak/wardrobe-twin` (root `vercel.json` is pre-configured to deploy `vercel_demo/` with zero build steps), **or** run locally via CLI:
+   ```bash
+   npx vercel --prod
+   ```
+2. Open your live `https://<project>.vercel.app` URL — it runs **WardrobeTwin Studio** directly in the browser using `@gradio/client` against `yisol/IDM-VTON` (A10G ZeroGPU), avoiding Vercel serverless timeouts and keeping uploaded photos strictly in browser memory.
+
+**Option B — Local Gradio Prototype:**
 ```bash
 python app_gradio.py --backend hf_space --port 7860
 # Add --share to generate a public gradio.live link for live presentations
@@ -123,6 +132,7 @@ python -m unittest discover -s tests -v
 
 | File | Purpose |
 | --- | --- |
+| `vercel.json` & `vercel_demo/` | Zero-build Vercel web app (**WardrobeTwin Studio**) with consent guardrail, in-memory session catalog, client-side Canvas raw-crop simulator, and direct browser `@gradio/client` calls to `yisol/IDM-VTON`. |
 | `download_viton_subset.py` | Downloads a deterministic 60-case VITON-HD test subset directly from Hugging Face (`TryOnVirtual/VITON-HD-TEST`) — zero Google Drive setup. |
 | `viton_utils.py` | Auto-detects VITON-HD directory layouts (local, nested Drive folders, or `.zip` archives) and parses `test_pairs.txt` & `vitonhd_test_tagged.json`. |
 | `prepare_data.py` | Locks **60 fixed paired VITON-HD test cases + 10 unpaired swap check cases** (`seed=42`), generates deterministic perturbed raw garment crops, and exports `preview_grid.png`. |

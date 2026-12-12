@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WardrobeTwin — Live Virtual Try-On Prototype (IDM-VTON)</title>
+  <meta
+    name="description"
+    content="WardrobeTwin Checkpoint 1 live virtual try-on prototype powered by yisol/IDM-VTON with consent guardrails, session closet catalog, and real-time telemetry."
+  />
+  <link
+    rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231d3b32'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Georgia,serif' font-size='18' fill='%23f6f4ef'%3EW%3C/text%3E%3C/svg%3E"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <header class="studio-header">
+      <div class="brand-block">
+        <h1>WardrobeTwin Studio</h1>
+        <p class="brand-subtitle">
+          Single upper-body visual preview powered by <strong>yisol/IDM-VTON</strong>. Visual appearance only &mdash; does not predict sizing or physical fit.
+        </p>
+      </div>
+      <div class="header-meta">
+        <span class="mono-tag">DL01 &middot; Checkpoint 1 Live Demo</span>
+        <span>Nivetha Nazar &bull; Hridai Metla &bull; Saliha Mehaboob</span>
+        <a href="https://github.com/Chimpfreak/wardrobe-twin" target="_blank" rel="noopener noreferrer">
+          github.com/Chimpfreak/wardrobe-twin
+        </a>
+      </div>
+    </header>
+
+    <!-- Privacy & Consent Guardrail -->
+    <section id="consent-bar" class="consent-bar" aria-label="User privacy consent">
+      <label class="consent-label" for="consent-checkbox">
+        <input id="consent-checkbox" type="checkbox" />
+        <span class="consent-text">
+          <strong>Privacy &amp; Consent Confirmation (Required)</strong>
+          <span>
+            I confirm consent for any uploaded images and agree not to retain identifiable photos without permission. Images stay in browser memory only and are cleared on reset.
+          </span>
+        </span>
+      </label>
+      <span id="consent-pill" class="consent-pill">Consent Required</span>
+    </section>
+
+    <!-- Dynamic Status Banner -->
+    <div id="status-banner" class="status-banner" role="status" aria-live="polite">
+      <span id="status-text"></span>
+    </div>
+
+    <main class="studio-grid">
+      <!-- LEFT COLUMN: Closet Digitization & Controlled Settings -->
+      <section class="panel" aria-label="Closet catalog and inference controls">
+        <div class="panel-section">
+          <div class="section-heading">
+            <h2>Closet Digitization (Session Catalog)</h2>
+            <span class="section-step">Step 01</span>
+          </div>
+
+          <div id="garment-dropzone" class="dropzone">
+            <input id="garment-file-input" type="file" accept="image/*" aria-label="Upload garment or outfit crop" />
+            <div class="dropzone-placeholder">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <strong>Drop garment or outfit crop here</strong>
+              <span>PNG, JPG, or WEBP &middot; click to browse</span>
+            </div>
+            <img id="garment-upload-preview" class="dropzone-preview" alt="Uploaded garment preview" />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="garment-tag-input">Garment Tag</label>
+            <input
+              id="garment-tag-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g., Navy casual shirt"
+            />
+          </div>
+
+          <label class="inline-check" for="raw-crop-checkbox">
+            <input id="raw-crop-checkbox" type="checkbox" />
+            <span>Simulate Baseline Raw-Crop Perturbation (&plusmn;24 px shift + blurred clutter)</span>
+          </label>
+
+          <div class="btn-row">
+            <button id="add-catalog-btn" class="btn btn-secondary" type="button">Add to Catalog</button>
+            <button id="clear-catalog-btn" class="btn btn-ghost" type="button">Clear Session</button>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label">
+              <span>Session Catalog</span>
+              <span id="catalog-count" class="mono-val">0 items</span>
+            </div>
+            <div id="catalog-gallery" class="catalog-gallery">
+              <div class="catalog-empty">No garments saved yet. Confirm consent and add an item above.</div>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="catalog-select">Selected Garment for Try-On</label>
+            <select id="catalog-select" class="select-input">
+              <option value="">-- Select a catalog garment --</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-heading">
+            <h2>Controlled Inference Settings</h2>
+            <span class="section-step">Step 02</span>
+          </div>
+
+          <div class="field-group" style="margin-top: 0;">
+            <label class="field-label" for="caption-input">
+              <span>Garment Caption</span>
+              <span class="mono-val">Baseline = generic</span>
+            </label>
+            <input
+              id="caption-input"
+              class="text-input"
+              type="text"
+              value="upper body garment"
+            />
+          </div>
+
+          <div class="controls-row">
+            <div class="field-group" style="margin-top: 0;">
+              <label class="field-label" for="steps-slider">
+                <span>Denoising Steps</span>
+                <span id="steps-value" class="mono-val">20</span>
+              </label>
+              <input id="steps-slider" type="range" min="20" max="40" step="5" value="20" />
+            </div>
+
+            <div class="field-group" style="margin-top: 0;">
+              <label class="field-label" for="seed-input">
+                <span>Fixed Seed</span>
+              </label>
+              <input id="seed-input" class="text-input" type="number" value="42" step="1" />
+            </div>
+          </div>
+
+          <label class="inline-check" for="autocrop-checkbox">
+            <input id="autocrop-checkbox" type="checkbox" />
+            <span>Auto 3:4 center-crop person photo (matches 768&times;1024 aspect)</span>
+          </label>
+
+          <details class="advanced-details">
+            <summary>Advanced: Optional Hugging Face Token (higher ZeroGPU quota)</summary>
+            <label class="field-label" for="hf-token-input">HF Access Token (kept in memory only)</label>
+            <input
+              id="hf-token-input"
+              class="text-input"
+              type="password"
+              autocomplete="off"
+              placeholder="hf_... (leave blank for anonymous ZeroGPU)"
+            />
+          </details>
+
+          <div class="btn-row" style="margin-top: 16px;">
+            <button id="generate-btn" class="btn btn-primary" type="button">
+              Generate Try-On Preview
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Reference Photo, Output Preview & Telemetry -->
+      <section class="panel" aria-label="Reference photo and virtual try-on results">
+        <div class="panel-section">
+          <div class="section-heading">
+            <h2>Full-Body Reference Photo</h2>
+            <span class="section-step">Step 03</span>
+          </div>
+
+          <div id="person-dropzone" class="dropzone person-zone">
+            <input id="person-file-input" type="file" accept="image/*" aria-label="Upload full-body reference photo" />
+            <div class="dropzone-placeholder">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+              <strong>Drop full-body reference photo here</strong>
+              <span>Frontal standing pose recommended &middot; click to browse</span>
+            </div>
+            <img id="person-upload-preview" class="dropzone-preview" alt="Uploaded person reference preview" />
+          </div>
+
+          <div id="progress-wrap" class="progress-wrap" aria-live="polite">
+            <div class="progress-header">
+              <span id="progress-label">Running SCHP auto-mask, DensePose &amp; IDM-VTON on A10G ZeroGPU...</span>
+              <span id="progress-timer" class="mono-val">0.0s</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-heading">
+            <h2>Try-On Output &amp; Auto-Mask Inspection</h2>
+            <span class="section-step">Result</span>
+          </div>
+
+          <div class="results-grid">
+            <div class="result-frame">
+              <div class="result-frame-header">
+                <span>Try-On Output Preview</span>
+                <a id="download-output-link" class="download-link" download="wardrobe_twin_tryon.png" target="_blank" rel="noopener noreferrer">Download PNG</a>
+              </div>
+              <div id="output-frame-body" class="result-frame-body">
+                <span class="result-empty">Generated try-on image will appear here.</span>
+                <img id="output-preview-img" alt="Generated virtual try-on preview" />
+              </div>
+            </div>
+
+            <div class="result-frame">
+              <div class="result-frame-header">
+                <span>Auto-Masked Input (SCHP + OpenPose)</span>
+              </div>
+              <div id="mask-frame-body" class="result-frame-body">
+                <span class="result-empty">Upper-body replacement mask will appear here.</span>
+                <img id="mask-preview-img" alt="Auto-masked upper-body input" />
+              </div>
+            </div>
+          </div>
+
+          <div class="telemetry-grid" aria-label="Live inference telemetry">
+            <div class="telemetry-cell">
+              <div class="t-label">Backend</div>
+              <div id="telem-backend" class="t-value">yisol/IDM-VTON</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="t-label">Latency</div>
+              <div id="telem-latency" class="t-value">&mdash;</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="t-label">Steps / Seed</div>
+              <div id="telem-config" class="t-value">20 / 42</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="t-label">Mask &amp; Pose</div>
+              <div id="telem-mask" class="t-value">Auto SCHP + DP</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="benchmark-footer">
+      <div>
+        <strong>Checkpoint 1 Locked Benchmark (VITON-HD, CC BY-NC 4.0)</strong> &mdash;
+        Client-side session memory only; no personal images persisted to server or Git.
+      </div>
+      <div class="benchmark-stats">
+        <span>Split: <strong>60 paired + 10 unpaired</strong></span>
+        <span>Baseline Mean SSIM (n=4): <strong>0.8327</strong></span>
+        <span>Avg Runtime (A10G): <strong>26.7 s</strong></span>
+        <span>Smoke Tests: <strong>6/6 passing</strong></span>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
