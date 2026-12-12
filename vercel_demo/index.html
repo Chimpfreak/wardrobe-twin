@@ -125,6 +125,46 @@
           </div>
 
           <div class="field-group" style="margin-top: 0;">
+            <label class="field-label" for="backend-select">
+              <span>Inference API Backend</span>
+              <span class="mono-val">IDM-VTON</span>
+            </label>
+            <select id="backend-select" class="select-input">
+              <option value="auto_failover" selected>Auto Failover (yisol/IDM-VTON &rarr; Nymbo Mirror)</option>
+              <option value="nymbo">Nymbo/Virtual-Try-On (Free IDM-VTON Mirror &middot; A10G)</option>
+              <option value="yisol">yisol/IDM-VTON (Official Space &middot; A10G)</option>
+              <option value="custom_hf">Custom Hugging Face Space URL (IDM-VTON mirror)</option>
+              <option value="replicate">Replicate API (cuuupid/idm-vton &middot; Dedicated GPU)</option>
+            </select>
+          </div>
+
+          <div id="custom-space-group" class="field-group" style="display: none;">
+            <label class="field-label" for="custom-space-url-input">
+              <span>Custom Hugging Face Space URL or ID</span>
+            </label>
+            <input
+              id="custom-space-url-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g., https://nymbo-virtual-try-on.hf.space or owner/space-name"
+            />
+          </div>
+
+          <div id="replicate-token-group" class="field-group" style="display: none;">
+            <label class="field-label" for="replicate-token-input">
+              <span>Replicate API Token</span>
+              <span class="mono-val">or Vercel env var</span>
+            </label>
+            <input
+              id="replicate-token-input"
+              class="text-input"
+              type="password"
+              autocomplete="off"
+              placeholder="r8_... (leave blank if REPLICATE_API_TOKEN is set on Vercel)"
+            />
+          </div>
+
+          <div class="field-group">
             <label class="field-label" for="caption-input">
               <span>Garment Caption</span>
               <span class="mono-val">Baseline = generic</span>

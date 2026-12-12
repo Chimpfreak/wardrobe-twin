@@ -1,18 +1,19 @@
 /**
  * WardrobeTwin — Vercel Live Demo Client
  *
- * Uses a direct, zero-dependency Gradio 4.x REST/SSE client with `credentials: "omit"`
- * against https://yisol-idm-vton.hf.space.
+ * Multi-backend IDM-VTON runner:
+ * - Auto Failover: tries official yisol/IDM-VTON, then automatically fails over to
+ *   verified IDM-VTON mirror Nymbo/Virtual-Try-On if quota/queue blocks the primary Space.
+ * - Custom HF Space URL: paste any running IDM-VTON Space URL or `owner/space-name`.
+ * - Replicate API (`cuuupid/idm-vton`): dedicated GPU with zero queue via `/api/replicate`.
  *
- * Why direct `credentials: "omit"` instead of `@gradio/client` defaults:
- * `@gradio/client` hardcodes `credentials: "include"` on preflighted requests, which
- * browsers reject on `OPTIONS /upload` and `OPTIONS /queue/join` when the upstream
- * Space does not return `Access-Control-Allow-Credentials: true` on preflight.
- * Using `credentials: "omit"` passes every browser CORS check cleanly with zero
- * Vercel serverless timeout limits and zero server photo storage.
+ * Uses direct Gradio 4.x REST/SSE with `credentials: "omit"` for clean browser CORS.
  */
 
-const SPACE_BASE = "https://yisol-idm-vton.hf.space";
+const HF_SPACES = {
+  yisol: { label: "yisol/IDM-VTON", base: "https://yisol-idm-vton.hf.space" },
+  nymbo: { label: "Nymbo/IDM-VTON", base: "https://nymbo-virtual-try-on.hf.space" },
+};
 
 // In-memory session state (cleared on reset or page unload)
 const state = {
@@ -20,7 +21,7 @@ const state = {
   pendingGarmentFile: null,
   personFile: null,
   selectedCatalogIndex: -1,
-  tryonFnIndex: null,
+  fnIndexCache: {},
   isRunning: false,
 };
 
@@ -46,6 +47,12 @@ const catalogCount = document.getElementById("catalog-count");
 const personDropzone = document.getElementById("person-dropzone");
 const personFileInput = document.getElementById("person-file-input");
 const personUploadPreview = document.getElementById("person-upload-preview");
+
+const backendSelect = document.getElementById("backend-select");
+const customSpaceGroup = document.getElementById("custom-space-group");
+const customSpaceUrlInput = document.getElementById("custom-space-url-input");
+const replicateTokenGroup = document.getElementById("replicate-token-group");
+const replicateTokenInput = document.getElementById("replicate-token-input");
 
 const captionInput = document.getElementById("caption-input");
 const stepsSlider = document.getElementById("steps-slider");
@@ -87,6 +94,34 @@ function updateConsentUI(highlightError = false) {
   }
 }
 
+function updateBackendFields() {
+  const mode = backendSelect.value;
+  customSpaceGroup.style.display = mode === "custom_hf" ? "block" : "none";
+  replicateTokenGroup.style.display = mode === "replicate" ? "block" : "none";
+}
+
+function normalizeSpaceBaseUrl(rawInput) {
+  let val = (rawInput || "").trim().replace(/\/+$/, "");
+  if (!val) {
+    throw new Error("Please enter a Hugging Face Space URL (e.g., https://nymbo-virtual-try-on.hf.space) or owner/space.");
+  }
+  if (/^https?:\/\//i.test(val)) {
+    // Convert https://huggingface.co/spaces/owner/space -> https://owner-space.hf.space
+    const hfMatch = val.match(/huggingface\.co\/spaces\/([^/]+)\/([^/?#]+)/i);
+    if (hfMatch) {
+      const slug = `${hfMatch[1]}-${hfMatch[2]}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+      return `https://${slug}.hf.space`;
+    }
+    return val;
+  }
+  if (val.includes("/")) {
+    const [owner, space] = val.split("/");
+    const slug = `${owner}-${space}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+    return `https://${slug}.hf.space`;
+  }
+  return `https://${val}`;
+}
+
 function mulberry32(seed) {
   let a = seed >>> 0;
   return function () {
@@ -120,6 +155,15 @@ async function normalizeUploadBlob(fileOrBlob, maxDim = 1280) {
   return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.92));
 }
 
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Failed to encode image as data URI."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /**
  * Simulates Setting 1 Baseline perturbed raw crop (±24px shift + subtle neutral blurred clutter)
  * right in HTML5 Canvas so it faithfully matches prepare_data.py without RGB color-blob artifacts.
@@ -138,12 +182,9 @@ async function createPerturbedRawCropBlob(file, indexSeed) {
   canvas.height = h;
   const ctx = canvas.getContext("2d");
 
-  // Slight zoom + shift avoids exposing blank borders (mirrors edge-padded shift in prepare_data.py)
   const pad = Math.abs(shiftPx) + 2;
   ctx.drawImage(bitmap, dx - pad, dy - pad, w + pad * 2, h + pad * 2);
 
-  // Fine neutral luminance haze (matches full-res RGB noise after GaussianBlur(radius=6),
-  // which averages out to neutral ~128 gray rather than colorful coarse RGB blocks)
   const noiseCanvas = document.createElement("canvas");
   const nw = Math.min(w, 256);
   const nh = Math.min(h, 256);
@@ -268,6 +309,8 @@ consentCheckbox.addEventListener("change", () => {
   }
 });
 
+backendSelect.addEventListener("change", updateBackendFields);
+
 stepsSlider.addEventListener("input", () => {
   stepsValue.textContent = stepsSlider.value;
   telemConfig.textContent = `${stepsSlider.value} / ${seedInput.value || 42}`;
@@ -331,33 +374,33 @@ function buildAuthHeaders(token) {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function resolveTryonFnIndex(token) {
-  if (state.tryonFnIndex !== null) {
-    return state.tryonFnIndex;
+async function resolveTryonFnIndex(spaceBase, token) {
+  if (state.fnIndexCache[spaceBase] !== undefined) {
+    return state.fnIndexCache[spaceBase];
   }
-  const resp = await fetch(`${SPACE_BASE}/config`, {
+  const resp = await fetch(`${spaceBase}/config`, {
     method: "GET",
     mode: "cors",
     credentials: "omit",
     headers: buildAuthHeaders(token),
   });
   if (!resp.ok) {
-    throw new Error(`Could not connect to yisol/IDM-VTON Space (HTTP ${resp.status}).`);
+    throw new Error(`Could not connect to ${spaceBase} (HTTP ${resp.status}).`);
   }
   const cfg = await resp.json();
   const idx = Array.isArray(cfg.dependencies)
     ? cfg.dependencies.findIndex((dep) => dep && dep.api_name === "tryon")
     : -1;
-  state.tryonFnIndex = idx >= 0 ? idx : 2;
-  return state.tryonFnIndex;
+  state.fnIndexCache[spaceBase] = idx >= 0 ? idx : 2;
+  return state.fnIndexCache[spaceBase];
 }
 
-async function uploadImagesToSpace(personBlob, garmentBlob, token) {
+async function uploadImagesToSpace(spaceBase, personBlob, garmentBlob, token) {
   const form = new FormData();
   form.append("files", personBlob, "person.jpg");
   form.append("files", garmentBlob, "garment.jpg");
 
-  const resp = await fetch(`${SPACE_BASE}/upload`, {
+  const resp = await fetch(`${spaceBase}/upload`, {
     method: "POST",
     mode: "cors",
     credentials: "omit",
@@ -366,35 +409,42 @@ async function uploadImagesToSpace(personBlob, garmentBlob, token) {
   });
   if (!resp.ok) {
     const errBody = await resp.text().catch(() => "");
-    throw new Error(`Upload to IDM-VTON Space failed (HTTP ${resp.status}): ${errBody.slice(0, 160)}`);
+    throw new Error(`Upload to ${spaceBase} failed (HTTP ${resp.status}): ${errBody.slice(0, 160)}`);
   }
   const paths = await resp.json();
   if (!Array.isArray(paths) || paths.length < 2) {
-    throw new Error("Unexpected upload response from IDM-VTON Space.");
+    throw new Error(`Unexpected upload response from ${spaceBase}.`);
   }
   return paths;
 }
 
-function resolveFileUrl(item) {
+function resolveFileUrl(spaceBase, item) {
   if (!item) return null;
   if (typeof item === "string") {
-    return item.startsWith("http") ? item : `${SPACE_BASE}/file=${item}`;
+    return item.startsWith("http") ? item : `${spaceBase}/file=${item}`;
   }
   if (item.url) return item.url;
-  if (item.path) return `${SPACE_BASE}/file=${item.path}`;
+  if (item.path) return `${spaceBase}/file=${item.path}`;
   return null;
 }
 
-async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, steps, seed, token, onProgress }) {
-  onProgress("Connecting to yisol/IDM-VTON Space...");
-  const fnIndex = await resolveTryonFnIndex(token);
+async function runHfSpaceIdmVton({
+  spaceBase,
+  spaceLabel,
+  personBlob,
+  garmentBlob,
+  caption,
+  autoCrop,
+  steps,
+  seed,
+  token,
+  onProgress,
+}) {
+  onProgress(`Connecting to ${spaceLabel}...`);
+  const fnIndex = await resolveTryonFnIndex(spaceBase, token);
 
-  onProgress("Uploading garment & reference photos...");
-  const [normPerson, normGarment] = await Promise.all([
-    normalizeUploadBlob(personBlob),
-    normalizeUploadBlob(garmentBlob),
-  ]);
-  const [personPath, garmentPath] = await uploadImagesToSpace(normPerson, normGarment, token);
+  onProgress(`Uploading garment & reference photos to ${spaceLabel}...`);
+  const [personPath, garmentPath] = await uploadImagesToSpace(spaceBase, personBlob, garmentBlob, token);
 
   const sessionHash = Math.random().toString(36).slice(2, 13);
   const joinPayload = {
@@ -417,8 +467,8 @@ async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, ste
     session_hash: sessionHash,
   };
 
-  onProgress("Joining A10G ZeroGPU queue...");
-  const joinResp = await fetch(`${SPACE_BASE}/queue/join`, {
+  onProgress(`Joining ${spaceLabel} GPU queue...`);
+  const joinResp = await fetch(`${spaceBase}/queue/join`, {
     method: "POST",
     mode: "cors",
     credentials: "omit",
@@ -430,11 +480,11 @@ async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, ste
   });
   if (!joinResp.ok) {
     const errBody = await joinResp.text().catch(() => "");
-    throw new Error(`Failed to join IDM-VTON queue (HTTP ${joinResp.status}): ${errBody.slice(0, 180)}`);
+    throw new Error(`Failed to join ${spaceLabel} queue (HTTP ${joinResp.status}): ${errBody.slice(0, 180)}`);
   }
 
   const sseResp = await fetch(
-    `${SPACE_BASE}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
+    `${spaceBase}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
     {
       method: "GET",
       mode: "cors",
@@ -446,7 +496,7 @@ async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, ste
     }
   );
   if (!sseResp.ok || !sseResp.body) {
-    throw new Error(`Could not open IDM-VTON result stream (HTTP ${sseResp.status}).`);
+    throw new Error(`Could not open ${spaceLabel} result stream (HTTP ${sseResp.status}).`);
   }
 
   const reader = sseResp.body.getReader();
@@ -478,21 +528,23 @@ async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, ste
         if (ev.msg === "estimation") {
           const rank = typeof ev.rank === "number" ? ev.rank + 1 : 1;
           const total = ev.queue_size || rank;
-          onProgress(`Queued on A10G ZeroGPU (position ${rank} of ${total})...`);
+          onProgress(`${spaceLabel}: queued (position ${rank} of ${total})...`);
         } else if (ev.msg === "process_starts") {
-          onProgress("Running SCHP auto-mask, DensePose & IDM-VTON on A10G GPU...");
+          onProgress(`${spaceLabel}: running SCHP auto-mask, DensePose & IDM-VTON...`);
         } else if (ev.msg === "process_completed") {
           if (!ev.success) {
-            const msg = ev.output?.error || ev.title || "Remote IDM-VTON Space returned an error.";
+            const msg = ev.output?.error || ev.title || `${spaceLabel} returned an error.`;
             throw new Error(msg);
           }
           const outData = ev.output?.data || [];
           return {
-            outputUrl: resolveFileUrl(outData[0]),
-            maskUrl: resolveFileUrl(outData[1]),
+            outputUrl: resolveFileUrl(spaceBase, outData[0]),
+            maskUrl: resolveFileUrl(spaceBase, outData[1]),
+            backendLabel: `${spaceLabel} (A10G)`,
+            maskLabel: "Auto SCHP + DP",
           };
         } else if (ev.msg === "queue_full") {
-          throw new Error("The public yisol/IDM-VTON ZeroGPU queue is currently full. Try again in a moment.");
+          throw new Error(`${spaceLabel} queue is currently full.`);
         }
       }
     }
@@ -500,7 +552,39 @@ async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, ste
     reader.cancel().catch(() => {});
   }
 
-  throw new Error("Connection closed before IDM-VTON returned an output image.");
+  throw new Error(`Connection closed before ${spaceLabel} returned an output image.`);
+}
+
+/* ---------------- Replicate Dedicated API via Vercel Serverless Proxy ---------------- */
+
+async function runReplicateIdmVton({ personBlob, garmentBlob, caption, autoCrop, steps, seed, token, onProgress }) {
+  onProgress("Encoding photos for Replicate (cuuupid/idm-vton)...");
+  const [human_img, garm_img] = await Promise.all([blobToDataUrl(personBlob), blobToDataUrl(garmentBlob)]);
+
+  onProgress("Running dedicated GPU inference via /api/replicate...");
+  const resp = await fetch("/api/replicate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      human_img,
+      garm_img,
+      garment_des: caption,
+      steps,
+      seed,
+      crop: autoCrop,
+      token,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `Replicate proxy failed (HTTP ${resp.status}).`);
+  }
+  return {
+    outputUrl: data.outputUrl,
+    maskUrl: null,
+    backendLabel: "Replicate IDM-VTON",
+    maskLabel: "Auto Upper-Body",
+  };
 }
 
 generateBtn.addEventListener("click", async () => {
@@ -525,13 +609,15 @@ generateBtn.addEventListener("click", async () => {
   const steps = Math.max(20, Math.min(40, Number(stepsSlider.value) || 20));
   const seed = Number.isFinite(Number(seedInput.value)) ? Math.trunc(Number(seedInput.value)) : 42;
   const autoCrop = autocropCheckbox.checked;
-  const token = (hfTokenInput.value || "").trim();
+  const hfToken = (hfTokenInput.value || "").trim();
+  const repToken = (replicateTokenInput.value || "").trim();
+  const mode = backendSelect.value;
 
   state.isRunning = true;
   generateBtn.disabled = true;
   generateBtn.textContent = "Generating Try-On...";
   progressWrap.classList.add("active");
-  progressLabel.textContent = "Connecting to yisol/IDM-VTON Space...";
+  progressLabel.textContent = "Preparing garment & reference photos...";
 
   const t0 = performance.now();
   const timerId = window.setInterval(() => {
@@ -539,48 +625,126 @@ generateBtn.addEventListener("click", async () => {
   }, 100);
 
   try {
-    const { outputUrl, maskUrl } = await runIdmVtonTryon({
-      personBlob: state.personFile,
-      garmentBlob: entry.blob,
-      caption,
-      autoCrop,
-      steps,
-      seed,
-      token,
-      onProgress: (msg) => {
-        progressLabel.textContent = msg;
-      },
-    });
+    const [normPerson, normGarment] = await Promise.all([
+      normalizeUploadBlob(state.personFile),
+      normalizeUploadBlob(entry.blob),
+    ]);
+
+    let result;
+    if (mode === "replicate") {
+      result = await runReplicateIdmVton({
+        personBlob: normPerson,
+        garmentBlob: normGarment,
+        caption,
+        autoCrop,
+        steps,
+        seed,
+        token: repToken,
+        onProgress: (m) => (progressLabel.textContent = m),
+      });
+    } else if (mode === "custom_hf") {
+      const customBase = normalizeSpaceBaseUrl(customSpaceUrlInput.value);
+      result = await runHfSpaceIdmVton({
+        spaceBase: customBase,
+        spaceLabel: "Custom HF Space",
+        personBlob: normPerson,
+        garmentBlob: normGarment,
+        caption,
+        autoCrop,
+        steps,
+        seed,
+        token: hfToken,
+        onProgress: (m) => (progressLabel.textContent = m),
+      });
+    } else if (mode === "nymbo") {
+      result = await runHfSpaceIdmVton({
+        spaceBase: HF_SPACES.nymbo.base,
+        spaceLabel: HF_SPACES.nymbo.label,
+        personBlob: normPerson,
+        garmentBlob: normGarment,
+        caption,
+        autoCrop,
+        steps,
+        seed,
+        token: hfToken,
+        onProgress: (m) => (progressLabel.textContent = m),
+      });
+    } else if (mode === "yisol") {
+      result = await runHfSpaceIdmVton({
+        spaceBase: HF_SPACES.yisol.base,
+        spaceLabel: HF_SPACES.yisol.label,
+        personBlob: normPerson,
+        garmentBlob: normGarment,
+        caption,
+        autoCrop,
+        steps,
+        seed,
+        token: hfToken,
+        onProgress: (m) => (progressLabel.textContent = m),
+      });
+    } else {
+      // Auto Failover: try primary yisol/IDM-VTON, fall back automatically to Nymbo/IDM-VTON
+      try {
+        result = await runHfSpaceIdmVton({
+          spaceBase: HF_SPACES.yisol.base,
+          spaceLabel: HF_SPACES.yisol.label,
+          personBlob: normPerson,
+          garmentBlob: normGarment,
+          caption,
+          autoCrop,
+          steps,
+          seed,
+          token: hfToken,
+          onProgress: (m) => (progressLabel.textContent = m),
+        });
+      } catch (primaryErr) {
+        progressLabel.textContent = `yisol/IDM-VTON unavailable (${primaryErr.message.slice(0, 60)}); switching to Nymbo IDM-VTON mirror...`;
+        result = await runHfSpaceIdmVton({
+          spaceBase: HF_SPACES.nymbo.base,
+          spaceLabel: HF_SPACES.nymbo.label,
+          personBlob: normPerson,
+          garmentBlob: normGarment,
+          caption,
+          autoCrop,
+          steps,
+          seed,
+          token: hfToken,
+          onProgress: (m) => (progressLabel.textContent = m),
+        });
+      }
+    }
 
     const elapsedSec = (performance.now() - t0) / 1000;
-    if (!outputUrl) {
-      throw new Error("IDM-VTON returned an empty output response.");
+    if (!result.outputUrl) {
+      throw new Error("Inference backend returned an empty output image.");
     }
 
-    outputPreviewImg.src = outputUrl;
+    outputPreviewImg.src = result.outputUrl;
     outputFrameBody.classList.add("has-output");
-    downloadOutputLink.href = outputUrl;
+    downloadOutputLink.href = result.outputUrl;
     downloadOutputLink.classList.add("visible");
 
-    if (maskUrl) {
-      maskPreviewImg.src = maskUrl;
+    if (result.maskUrl) {
+      maskPreviewImg.src = result.maskUrl;
       maskFrameBody.classList.add("has-output");
+    } else {
+      maskFrameBody.classList.remove("has-output");
     }
 
-    telemBackend.textContent = "IDM-VTON (A10G)";
+    telemBackend.textContent = result.backendLabel;
     telemLatency.textContent = `${elapsedSec.toFixed(2)} s`;
     telemConfig.textContent = `${steps} / ${seed}`;
-    telemMask.textContent = "Auto SCHP + DP";
+    telemMask.textContent = result.maskLabel;
 
     showStatus(
-      `Generated preview for '${entry.tag}' (caption='${caption}', steps=${steps}, seed=${seed}) in ${elapsedSec.toFixed(2)}s.`,
+      `Generated preview via ${result.backendLabel} for '${entry.tag}' (steps=${steps}, seed=${seed}) in ${elapsedSec.toFixed(2)}s.`,
       "success"
     );
   } catch (err) {
     const rawMsg = err?.message || String(err);
     if (rawMsg.toLowerCase().includes("quota")) {
       showStatus(
-        `Hugging Face ZeroGPU free quota paused: ${rawMsg}. Paste a free HF_TOKEN in Advanced Settings or show your saved Checkpoint 1 pilot grids.`,
+        `ZeroGPU free quota paused: ${rawMsg}. Switch the Inference API dropdown to Replicate API, paste a Custom HF Space URL, or add a free HF_TOKEN in Advanced Settings.`,
         "error"
       );
     } else {
@@ -597,4 +761,5 @@ generateBtn.addEventListener("click", async () => {
 
 // Initialize UI state
 updateConsentUI(false);
+updateBackendFields();
 renderCatalog();
