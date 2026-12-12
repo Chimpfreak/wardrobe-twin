@@ -1,12 +1,18 @@
 /**
  * WardrobeTwin — Vercel Live Demo Client
- * Connects directly from the browser to the official yisol/IDM-VTON ZeroGPU Space
- * via @gradio/client (no Vercel serverless timeout limits, zero server photo retention).
+ *
+ * Uses a direct, zero-dependency Gradio 4.x REST/SSE client with `credentials: "omit"`
+ * against https://yisol-idm-vton.hf.space.
+ *
+ * Why direct `credentials: "omit"` instead of `@gradio/client` defaults:
+ * `@gradio/client` hardcodes `credentials: "include"` on preflighted requests, which
+ * browsers reject on `OPTIONS /upload` and `OPTIONS /queue/join` when the upstream
+ * Space does not return `Access-Control-Allow-Credentials: true` on preflight.
+ * Using `credentials: "omit"` passes every browser CORS check cleanly with zero
+ * Vercel serverless timeout limits and zero server photo storage.
  */
 
-import { Client } from "https://cdn.jsdelivr.net/npm/@gradio/client@1.14.1/+esm";
-
-const SPACE_ID = "yisol/IDM-VTON";
+const SPACE_BASE = "https://yisol-idm-vton.hf.space";
 
 // In-memory session state (cleared on reset or page unload)
 const state = {
@@ -14,8 +20,7 @@ const state = {
   pendingGarmentFile: null,
   personFile: null,
   selectedCatalogIndex: -1,
-  client: null,
-  clientTokenKey: "",
+  tryonFnIndex: null,
   isRunning: false,
 };
 
@@ -82,9 +87,6 @@ function updateConsentUI(highlightError = false) {
   }
 }
 
-/**
- * Deterministic mulberry32 PRNG matching our fixed seed=42 philosophy for client-side raw-crop simulation.
- */
 function mulberry32(seed) {
   let a = seed >>> 0;
   return function () {
@@ -94,6 +96,28 @@ function mulberry32(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * Resize huge phone camera photos (>1280px) cleanly before upload to keep classroom Wi-Fi fast.
+ */
+async function normalizeUploadBlob(fileOrBlob, maxDim = 1280) {
+  const bitmap = await createImageBitmap(fileOrBlob);
+  const { width: w, height: h } = bitmap;
+  if (w <= maxDim && h <= maxDim && fileOrBlob.size <= 1_500_000) {
+    bitmap.close();
+    return fileOrBlob;
+  }
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = tw;
+  canvas.height = th;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(bitmap, 0, 0, tw, th);
+  bitmap.close();
+  return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.92));
 }
 
 /**
@@ -114,12 +138,10 @@ async function createPerturbedRawCropBlob(file, indexSeed) {
   canvas.height = h;
   const ctx = canvas.getContext("2d");
 
-  // Fill soft neutral edge backdrop, then draw shifted garment
   ctx.fillStyle = "#dad8d2";
   ctx.fillRect(0, 0, w, h);
   ctx.drawImage(bitmap, dx, dy, w, h);
 
-  // Generate low-res noise tile and upscale smoothly to simulate Gaussian-blurred clutter
   const noiseCanvas = document.createElement("canvas");
   const nw = Math.max(24, Math.round(w / 14));
   const nh = Math.max(24, Math.round(h / 14));
@@ -301,15 +323,182 @@ clearCatalogBtn.addEventListener("click", () => {
   showStatus("Cleared session catalog from browser memory.", "info");
 });
 
-async function getSpaceClient() {
-  const token = (hfTokenInput.value || "").trim();
-  if (state.client && state.clientTokenKey === token) {
-    return state.client;
+/* ---------------- Direct Gradio 4.x CORS-Clean Client (credentials: "omit") ---------------- */
+
+function buildAuthHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function resolveTryonFnIndex(token) {
+  if (state.tryonFnIndex !== null) {
+    return state.tryonFnIndex;
   }
-  const options = token ? { hf_token: token } : undefined;
-  state.client = await Client.connect(SPACE_ID, options);
-  state.clientTokenKey = token;
-  return state.client;
+  const resp = await fetch(`${SPACE_BASE}/config`, {
+    method: "GET",
+    mode: "cors",
+    credentials: "omit",
+    headers: buildAuthHeaders(token),
+  });
+  if (!resp.ok) {
+    throw new Error(`Could not connect to yisol/IDM-VTON Space (HTTP ${resp.status}).`);
+  }
+  const cfg = await resp.json();
+  const idx = Array.isArray(cfg.dependencies)
+    ? cfg.dependencies.findIndex((dep) => dep && dep.api_name === "tryon")
+    : -1;
+  state.tryonFnIndex = idx >= 0 ? idx : 2;
+  return state.tryonFnIndex;
+}
+
+async function uploadImagesToSpace(personBlob, garmentBlob, token) {
+  const form = new FormData();
+  form.append("files", personBlob, "person.jpg");
+  form.append("files", garmentBlob, "garment.jpg");
+
+  const resp = await fetch(`${SPACE_BASE}/upload`, {
+    method: "POST",
+    mode: "cors",
+    credentials: "omit",
+    headers: buildAuthHeaders(token),
+    body: form,
+  });
+  if (!resp.ok) {
+    const errBody = await resp.text().catch(() => "");
+    throw new Error(`Upload to IDM-VTON Space failed (HTTP ${resp.status}): ${errBody.slice(0, 160)}`);
+  }
+  const paths = await resp.json();
+  if (!Array.isArray(paths) || paths.length < 2) {
+    throw new Error("Unexpected upload response from IDM-VTON Space.");
+  }
+  return paths;
+}
+
+function resolveFileUrl(item) {
+  if (!item) return null;
+  if (typeof item === "string") {
+    return item.startsWith("http") ? item : `${SPACE_BASE}/file=${item}`;
+  }
+  if (item.url) return item.url;
+  if (item.path) return `${SPACE_BASE}/file=${item.path}`;
+  return null;
+}
+
+async function runIdmVtonTryon({ personBlob, garmentBlob, caption, autoCrop, steps, seed, token, onProgress }) {
+  onProgress("Connecting to yisol/IDM-VTON Space...");
+  const fnIndex = await resolveTryonFnIndex(token);
+
+  onProgress("Uploading garment & reference photos...");
+  const [normPerson, normGarment] = await Promise.all([
+    normalizeUploadBlob(personBlob),
+    normalizeUploadBlob(garmentBlob),
+  ]);
+  const [personPath, garmentPath] = await uploadImagesToSpace(normPerson, normGarment, token);
+
+  const sessionHash = Math.random().toString(36).slice(2, 13);
+  const joinPayload = {
+    data: [
+      {
+        background: { path: personPath, orig_name: "person.jpg", meta: { _type: "gradio.FileData" } },
+        layers: [],
+        composite: null,
+      },
+      { path: garmentPath, orig_name: "garment.jpg", meta: { _type: "gradio.FileData" } },
+      caption,
+      true,
+      autoCrop,
+      steps,
+      seed,
+    ],
+    event_data: null,
+    fn_index: fnIndex,
+    trigger_id: null,
+    session_hash: sessionHash,
+  };
+
+  onProgress("Joining A10G ZeroGPU queue...");
+  const joinResp = await fetch(`${SPACE_BASE}/queue/join`, {
+    method: "POST",
+    mode: "cors",
+    credentials: "omit",
+    headers: {
+      "Content-Type": "application/json",
+      ...buildAuthHeaders(token),
+    },
+    body: JSON.stringify(joinPayload),
+  });
+  if (!joinResp.ok) {
+    const errBody = await joinResp.text().catch(() => "");
+    throw new Error(`Failed to join IDM-VTON queue (HTTP ${joinResp.status}): ${errBody.slice(0, 180)}`);
+  }
+
+  const sseResp = await fetch(
+    `${SPACE_BASE}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
+    {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      headers: {
+        Accept: "text/event-stream",
+        ...buildAuthHeaders(token),
+      },
+    }
+  );
+  if (!sseResp.ok || !sseResp.body) {
+    throw new Error(`Could not open IDM-VTON result stream (HTTP ${sseResp.status}).`);
+  }
+
+  const reader = sseResp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+
+        let ev;
+        try {
+          ev = JSON.parse(jsonStr);
+        } catch {
+          continue;
+        }
+
+        if (ev.msg === "estimation") {
+          const rank = typeof ev.rank === "number" ? ev.rank + 1 : 1;
+          const total = ev.queue_size || rank;
+          onProgress(`Queued on A10G ZeroGPU (position ${rank} of ${total})...`);
+        } else if (ev.msg === "process_starts") {
+          onProgress("Running SCHP auto-mask, DensePose & IDM-VTON on A10G GPU...");
+        } else if (ev.msg === "process_completed") {
+          if (!ev.success) {
+            const msg = ev.output?.error || ev.title || "Remote IDM-VTON Space returned an error.";
+            throw new Error(msg);
+          }
+          const outData = ev.output?.data || [];
+          return {
+            outputUrl: resolveFileUrl(outData[0]),
+            maskUrl: resolveFileUrl(outData[1]),
+          };
+        } else if (ev.msg === "queue_full") {
+          throw new Error("The public yisol/IDM-VTON ZeroGPU queue is currently full. Try again in a moment.");
+        }
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+
+  throw new Error("Connection closed before IDM-VTON returned an output image.");
 }
 
 generateBtn.addEventListener("click", async () => {
@@ -334,12 +523,13 @@ generateBtn.addEventListener("click", async () => {
   const steps = Math.max(20, Math.min(40, Number(stepsSlider.value) || 20));
   const seed = Number.isFinite(Number(seedInput.value)) ? Math.trunc(Number(seedInput.value)) : 42;
   const autoCrop = autocropCheckbox.checked;
+  const token = (hfTokenInput.value || "").trim();
 
   state.isRunning = true;
   generateBtn.disabled = true;
   generateBtn.textContent = "Generating Try-On...";
   progressWrap.classList.add("active");
-  progressLabel.textContent = "Connecting to yisol/IDM-VTON (A10G ZeroGPU)...";
+  progressLabel.textContent = "Connecting to yisol/IDM-VTON Space...";
 
   const t0 = performance.now();
   const timerId = window.setInterval(() => {
@@ -347,35 +537,27 @@ generateBtn.addEventListener("click", async () => {
   }, 100);
 
   try {
-    const client = await getSpaceClient();
-    progressLabel.textContent = "Running SCHP auto-mask, DensePose & 20-step SDXL try-on...";
-
-    const result = await client.predict("/tryon", {
-      dict: {
-        background: state.personFile,
-        layers: [],
-        composite: null,
+    const { outputUrl, maskUrl } = await runIdmVtonTryon({
+      personBlob: state.personFile,
+      garmentBlob: entry.blob,
+      caption,
+      autoCrop,
+      steps,
+      seed,
+      token,
+      onProgress: (msg) => {
+        progressLabel.textContent = msg;
       },
-      garm_img: entry.blob,
-      garment_des: caption,
-      is_checked: true,
-      is_checked_crop: autoCrop,
-      denoise_steps: steps,
-      seed: seed,
     });
 
     const elapsedSec = (performance.now() - t0) / 1000;
-    const [outItem, maskItem] = result.data || [];
-    const outUrl = typeof outItem === "string" ? outItem : outItem?.url;
-    const maskUrl = typeof maskItem === "string" ? maskItem : maskItem?.url;
-
-    if (!outUrl) {
+    if (!outputUrl) {
       throw new Error("IDM-VTON returned an empty output response.");
     }
 
-    outputPreviewImg.src = outUrl;
+    outputPreviewImg.src = outputUrl;
     outputFrameBody.classList.add("has-output");
-    downloadOutputLink.href = outUrl;
+    downloadOutputLink.href = outputUrl;
     downloadOutputLink.classList.add("visible");
 
     if (maskUrl) {
